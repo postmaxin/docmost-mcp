@@ -1,7 +1,7 @@
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-use crate::docmost_client::Page;
+use crate::docmost_client::{NestError, Page, PagePlacement};
 use crate::types::{
     DocmostComment, DocmostCurrentUserResponse, DocmostPage, DocmostPageListItem,
     DocmostSearchResult, DocmostUser,
@@ -292,6 +292,56 @@ pub fn format_created_page(page: &DocmostPage, requested_title: &str) -> String 
     lines.join("\n")
 }
 
+/// Format a create whose page exists but is not confirmed under `parent`. Leads with the
+/// warning so a caller can't read it as a plain success, says where the page is (or that
+/// it is unknown), and says not to re-run the create (that would make a duplicate page).
+pub fn format_created_page_not_nested(
+    page: &DocmostPage,
+    requested_title: &str,
+    parent: &str,
+    nest_error: &NestError,
+) -> String {
+    let reason = &nest_error.reason;
+    let title = page.title.as_deref().unwrap_or(requested_title);
+    // docmost_move_page and docmost_get_page both accept either ID.
+    let handle = page.id.as_deref().or(page.slug_id.as_deref());
+    let (location, check) = match &nest_error.placement {
+        PagePlacement::Root => ("it is at the space root".to_string(), None),
+        PagePlacement::Parent(other) => (format!("it is under page {other}"), None),
+        PagePlacement::Unknown => (
+            "its location could not be confirmed (it may already be under the parent)".to_string(),
+            handle.map(|handle| {
+                format!(
+                    "Before moving it, check its parent: run docmost_get_page with slug_id \
+                     `{handle}` and response_format \"json\", and look at page.parentPageId."
+                )
+            }),
+        ),
+    };
+    let mut lines = vec![
+        format!(
+            "WARNING: the page was created, but it is not confirmed under parent page \
+             {parent}: {location}. Nesting failed: {reason}"
+        ),
+        "Do not run docmost_create_page again (that would create a duplicate).".to_string(),
+    ];
+    lines.extend(check);
+    lines.push(match handle {
+        Some(handle) => format!(
+            "To nest it, once the user approves, run docmost_move_page with confirm: true, \
+             page_id `{handle}` and parent_page_id {parent}."
+        ),
+        None => format!(
+            "Docmost returned no ID for it: find the page titled \"{title}\" with \
+             docmost_search_pages, then, once the user approves, run docmost_move_page with \
+             confirm: true, its page ID and parent_page_id {parent}."
+        ),
+    });
+    lines.push(String::new());
+    lines.push(format_created_page(page, requested_title));
+    lines.join("\n")
+}
+
 /// Format the update confirmation. `body_note` carries an optional caveat about the body
 /// update (e.g. "not applied on this server version"); it is appended only when present,
 /// so a title-only update or a fully-applied body update has no misleading note.
@@ -429,6 +479,94 @@ mod tests {
         assert!(output.contains("Page ID: Unknown"), "output: {output}");
         assert!(output.contains("Slug ID: Unknown"), "output: {output}");
         assert!(output.contains("Space ID: Unknown"), "output: {output}");
+    }
+
+    fn not_nested(placement: PagePlacement) -> String {
+        format_created_page_not_nested(
+            &page(json!({ "id": "p1", "slugId": "s1", "title": "Child", "spaceId": "space-1" })),
+            "Child",
+            "parent-1",
+            &NestError {
+                reason: "HTTP 403: Forbidden".to_string(),
+                placement,
+            },
+        )
+    }
+
+    #[test]
+    fn format_created_page_not_nested_leads_with_warning_and_move_hint() {
+        let output = not_nested(PagePlacement::Root);
+        assert!(output.starts_with("WARNING:"), "output: {output}");
+        assert!(
+            output.contains("not confirmed under parent page parent-1"),
+            "{output}"
+        );
+        assert!(output.contains("it is at the space root"), "{output}");
+        assert!(output.contains("HTTP 403: Forbidden"), "{output}");
+        assert!(
+            output.contains("Do not run docmost_create_page again"),
+            "{output}"
+        );
+        // The recovery call must be one the tool accepts: confirm is required.
+        assert!(
+            output.contains(
+                "docmost_move_page with confirm: true, page_id `p1` and parent_page_id parent-1"
+            ),
+            "{output}"
+        );
+        assert!(!output.contains("docmost_get_page"), "{output}");
+        assert!(
+            output.contains("Created Docmost page \"Child\"."),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn format_created_page_not_nested_names_another_parent() {
+        let output = not_nested(PagePlacement::Parent("elsewhere".to_string()));
+        assert!(output.contains("it is under page elsewhere"), "{output}");
+        assert!(!output.contains("space root"), "{output}");
+    }
+
+    #[test]
+    fn format_created_page_not_nested_unknown_location_says_check_first() {
+        let output = not_nested(PagePlacement::Unknown);
+        assert!(!output.contains("space root"), "{output}");
+        assert!(output.contains("could not be confirmed"), "{output}");
+        assert!(
+            output.contains("docmost_get_page with slug_id `p1` and response_format \"json\""),
+            "{output}"
+        );
+        assert!(output.contains("page.parentPageId"), "{output}");
+    }
+
+    #[test]
+    fn format_created_page_not_nested_falls_back_to_slug_then_search() {
+        let nest_error = NestError {
+            reason: "no id".to_string(),
+            placement: PagePlacement::Root,
+        };
+        let slug_only = format_created_page_not_nested(
+            &page(json!({ "slugId": "s1", "title": "Child" })),
+            "Child",
+            "parent-1",
+            &nest_error,
+        );
+        assert!(
+            slug_only.contains("page_id `s1` and parent_page_id"),
+            "{slug_only}"
+        );
+        let no_ids = format_created_page_not_nested(
+            &page(json!({ "title": "Child" })),
+            "Child",
+            "parent-1",
+            &nest_error,
+        );
+        assert!(!no_ids.contains("page_id Unknown"), "{no_ids}");
+        assert!(
+            no_ids.contains("find the page titled \"Child\" with docmost_search_pages"),
+            "{no_ids}"
+        );
     }
 
     #[test]

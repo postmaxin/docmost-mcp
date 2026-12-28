@@ -9,7 +9,7 @@ use crate::{
     prosemirror::{WriteContext, markdown_to_prosemirror_in},
     server::{
         DocmostMcpServer,
-        render::{format_created_page, format_updated_page},
+        render::{format_created_page, format_created_page_not_nested, format_updated_page},
     },
     types::{CreatePageInput, UpdatePageInput},
 };
@@ -18,7 +18,7 @@ use crate::{
 impl DocmostMcpServer {
     #[tool(
         name = "docmost_create_page",
-        description = "Create a new Docmost page in a space from Markdown content.",
+        description = "Create a new Docmost page in a space from Markdown content, optionally nested under a parent page.",
         annotations(
             title = "Create Docmost Page",
             read_only_hint = false,
@@ -33,13 +33,14 @@ impl DocmostMcpServer {
     ) -> Result<String, ErrorData> {
         // Markdown body is sent verbatim: the client routes it through Docmost's import
         // endpoint, which converts Markdown -> ProseMirror server-side and persists the
-        // body (incl. the Yjs ydoc the editor reads from) on every Docmost version.
-        let page = self
+        // body (incl. the Yjs ydoc the editor reads from) on every Docmost version. The
+        // import has no parent parameter, so the client moves the page under the parent.
+        let created = self
             .run_write(
                 input.confirm,
                 "create_page",
                 &input.space_id,
-                self.client.create_page(
+                self.client.create_page_nested(
                     &input.space_id,
                     &input.title,
                     input.markdown.as_deref(),
@@ -48,22 +49,29 @@ impl DocmostMcpServer {
             )
             .await?;
 
-        let mut output = format_created_page(&page, &input.title);
-        // Be honest: a page created WITH a body goes through the import endpoint, which has
-        // no parent parameter, so `parent_page_id` is silently ignored and the page lands
-        // at the space root. Say so rather than report a plain success.
-        let has_body = input
-            .markdown
+        let (Some(nest_error), Some(parent)) = (&created.nest_error, &input.parent_page_id) else {
+            return Ok(format_created_page(&created.page, &input.title));
+        };
+        // The page exists but is not nested. Report success (an error invites a retry that
+        // makes a duplicate), lead with the warning, and log the failed step on its own.
+        let page_id = created
+            .page
+            .id
             .as_deref()
-            .is_some_and(|m| !m.trim().is_empty());
-        if has_body && input.parent_page_id.is_some() {
-            output.push_str(
-                "\n\nNote: this page was created at the space root — parent_page_id is not \
-                 applied when a Markdown body is provided (Docmost's import path has no parent \
-                 parameter). Use docmost_move_page afterwards to nest it under a parent.",
-            );
+            .or(created.page.slug_id.as_deref())
+            .unwrap_or("unknown");
+        tracing::warn!(%page_id, %parent, reason = %nest_error.reason, placement = ?nest_error.placement, "Created page could not be nested under its parent");
+        if let Err(error) =
+            crate::audit::record_mutation("create_page.nest", page_id, "failed").await
+        {
+            tracing::error!(%page_id, %error, "Failed to append nesting failure to audit log");
         }
-        Ok(output)
+        Ok(format_created_page_not_nested(
+            &created.page,
+            &input.title,
+            parent,
+            nest_error,
+        ))
     }
 
     #[tool(

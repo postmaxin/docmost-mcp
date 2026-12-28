@@ -101,6 +101,7 @@ impl<T> Page<T> {
 mod attachments;
 pub use attachments::{UploadOutcomeUnknown, is_outcome_unknown};
 mod writes;
+pub use writes::{CreatedPage, NestError, PagePlacement};
 
 impl DocmostClient {
     pub fn new(auth_manager: AuthManager) -> Self {

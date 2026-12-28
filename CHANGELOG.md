@@ -17,6 +17,17 @@ All notable changes are documented here. The format loosely follows
   two different products. **Breaking** for anyone who pinned the old names.
 
 ### Fixed
+- **`docmost_create_page` now nests pages that have a Markdown body.** A body goes
+  through Docmost's import endpoint, which has no parent parameter, so
+  `parent_page_id` was ignored and the page always landed at the space root. The
+  tool now checks the parent first (it must exist and be in the same space, or
+  nothing is created), imports the page, then moves it under the parent. If that
+  move fails, the page still exists: the result is a success that leads with a
+  warning, says where the page is (read back from Docmost, or "could not be
+  confirmed"), and gives the exact `docmost_move_page` call to finish, rather than an error
+  that would invite a duplicate-creating retry. The failed step is logged to the
+  mutation audit log as `create_page.nest`.
+
 - **Protected-resource metadata is also served at its RFC 9728 path.** The
   metadata for the `/mcp` resource belongs at
   `/.well-known/oauth-protected-resource/mcp` (the well-known path plus the

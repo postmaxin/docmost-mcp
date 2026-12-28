@@ -438,9 +438,10 @@ async fn create_page_blank_markdown_falls_back_to_title_only() -> Result<()> {
 
 #[tokio::test]
 async fn create_page_with_body_ignores_parent_page_id() -> Result<()> {
-    // Characterization test for a documented limitation: the import endpoint has no
-    // parent parameter, so a body-bearing create silently lands at the space root and
-    // `parent_page_id` is dropped. If this ever changes, update the tool docs/response.
+    // The low-level `create_page` can't nest a body-bearing page: the import endpoint has
+    // no parent parameter, so the page lands at the space root and `parent_page_id` is
+    // dropped. `create_page_nested` (what the tool calls) moves it afterwards; see
+    // tests/create_nested_page_test.rs.
     let temp = TempDir::new()?;
     let (client, state, _) = spawn(&temp).await?;
 
