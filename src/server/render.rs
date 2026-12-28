@@ -301,16 +301,21 @@ pub fn format_created_page_not_nested(
     parent: &str,
     nest_error: &NestError,
 ) -> String {
-    let page_id = format_optional_id(page.id.as_deref());
     let reason = &nest_error.reason;
-    let (location, next_step) = match &nest_error.placement {
+    let title = page.title.as_deref().unwrap_or(requested_title);
+    // docmost_move_page and docmost_get_page both accept either ID.
+    let handle = page.id.as_deref().or(page.slug_id.as_deref());
+    let (location, check) = match &nest_error.placement {
         PagePlacement::Root => ("it is at the space root".to_string(), None),
         PagePlacement::Parent(other) => (format!("it is under page {other}"), None),
         PagePlacement::Unknown => (
             "its location could not be confirmed (it may already be under the parent)".to_string(),
-            Some(format!(
-                "Check its parent with docmost_get_page {page_id} before moving it."
-            )),
+            handle.map(|handle| {
+                format!(
+                    "Before moving it, check its parent: run docmost_get_page with slug_id \
+                     `{handle}` and response_format \"json\", and look at page.parentPageId."
+                )
+            }),
         ),
     };
     let mut lines = vec![
@@ -320,11 +325,18 @@ pub fn format_created_page_not_nested(
         ),
         "Do not run docmost_create_page again (that would create a duplicate).".to_string(),
     ];
-    lines.extend(next_step);
-    lines.push(format!(
-        "To nest it, once the user approves, run docmost_move_page with confirm: true, \
-         page_id {page_id} and parent_page_id {parent}."
-    ));
+    lines.extend(check);
+    lines.push(match handle {
+        Some(handle) => format!(
+            "To nest it, once the user approves, run docmost_move_page with confirm: true, \
+             page_id `{handle}` and parent_page_id {parent}."
+        ),
+        None => format!(
+            "Docmost returned no ID for it: find the page titled \"{title}\" with \
+             docmost_search_pages, then, once the user approves, run docmost_move_page with \
+             confirm: true, its page ID and parent_page_id {parent}."
+        ),
+    });
     lines.push(String::new());
     lines.push(format_created_page(page, requested_title));
     lines.join("\n")
@@ -522,8 +534,38 @@ mod tests {
         assert!(!output.contains("space root"), "{output}");
         assert!(output.contains("could not be confirmed"), "{output}");
         assert!(
-            output.contains("docmost_get_page `p1` before moving"),
+            output.contains("docmost_get_page with slug_id `p1` and response_format \"json\""),
             "{output}"
+        );
+        assert!(output.contains("page.parentPageId"), "{output}");
+    }
+
+    #[test]
+    fn format_created_page_not_nested_falls_back_to_slug_then_search() {
+        let nest_error = NestError {
+            reason: "no id".to_string(),
+            placement: PagePlacement::Root,
+        };
+        let slug_only = format_created_page_not_nested(
+            &page(json!({ "slugId": "s1", "title": "Child" })),
+            "Child",
+            "parent-1",
+            &nest_error,
+        );
+        assert!(
+            slug_only.contains("page_id `s1` and parent_page_id"),
+            "{slug_only}"
+        );
+        let no_ids = format_created_page_not_nested(
+            &page(json!({ "title": "Child" })),
+            "Child",
+            "parent-1",
+            &nest_error,
+        );
+        assert!(!no_ids.contains("page_id Unknown"), "{no_ids}");
+        assert!(
+            no_ids.contains("find the page titled \"Child\" with docmost_search_pages"),
+            "{no_ids}"
         );
     }
 

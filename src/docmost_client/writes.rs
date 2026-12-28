@@ -130,11 +130,12 @@ impl super::DocmostClient {
         }
 
         let page = self.create_page(space_id, title, markdown, None).await?;
-        let Some(page_id) = page.id.clone() else {
+        // Both the move and the re-read accept a slug ID, so fall back to it.
+        let Some(page_id) = page.id.clone().or_else(|| page.slug_id.clone()) else {
             return Ok(CreatedPage {
                 page,
                 nest_error: Some(NestError {
-                    reason: "Docmost returned no ID for the new page".to_string(),
+                    reason: "Docmost returned no ID or slug ID for the new page".to_string(),
                     // The import endpoint always creates at the space root.
                     placement: PagePlacement::Root,
                 }),
