@@ -12,9 +12,36 @@ use crate::{
 #[derive(Debug)]
 pub struct CreatedPage {
     pub page: DocmostPage,
-    /// Set when the page was created but is NOT under the requested parent (it is at the
-    /// space root): why the move failed. The page itself exists either way.
-    pub nest_error: Option<String>,
+    /// Set when the page was created but is not confirmed to be under the requested
+    /// parent. The page itself exists either way.
+    pub nest_error: Option<NestError>,
+}
+
+/// Why a created page is not confirmed under its parent, and where it is.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NestError {
+    pub reason: String,
+    pub placement: PagePlacement,
+}
+
+/// Where a created page is after a failed nesting step, as last read from Docmost.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PagePlacement {
+    /// At the space root.
+    Root,
+    /// Under this page, which is not the requested parent.
+    Parent(String),
+    /// Docmost could not be asked: the page may or may not be under the parent.
+    Unknown,
+}
+
+impl PagePlacement {
+    fn of(page: &DocmostPage) -> Self {
+        match page.parent_page_id.as_deref() {
+            None => Self::Root,
+            Some(parent) => Self::Parent(parent.to_string()),
+        }
+    }
 }
 
 /// Write operations (page create/update + structural moves). Split from the read
@@ -106,29 +133,38 @@ impl super::DocmostClient {
         let Some(page_id) = page.id.clone() else {
             return Ok(CreatedPage {
                 page,
-                nest_error: Some("Docmost returned no ID for the new page".to_string()),
+                nest_error: Some(NestError {
+                    reason: "Docmost returned no ID for the new page".to_string(),
+                    // The import endpoint always creates at the space root.
+                    placement: PagePlacement::Root,
+                }),
             });
         };
-        let nest_error = match self.move_page(&page_id, Some(&parent_uuid)).await {
-            // Check where the page really ended up, not only that the move call succeeded.
-            Ok(moved) if moved.parent_page_id.as_deref() == Some(parent_uuid.as_str()) => {
-                return Ok(CreatedPage {
-                    page: moved,
-                    nest_error: None,
-                });
-            }
-            Ok(moved) => format!(
-                "Docmost accepted the move, but the page's parent is {} instead of {parent_uuid}",
-                moved
-                    .parent_page_id
-                    .as_deref()
-                    .unwrap_or("none (space root)")
+        // Check where the page really ended up, not only whether the move call succeeded.
+        // The move can fail before, during or after Docmost moves the page (its re-read
+        // can fail too), so after an error, ask Docmost where the page is now.
+        let (reason, latest) = match self.move_page(&page_id, Some(&parent_uuid)).await {
+            Ok(moved) => (
+                format!("Docmost accepted the move, but the page's parent is not {parent_uuid}"),
+                Some(moved),
             ),
-            Err(error) => format!("{error:#}"),
+            Err(error) => (
+                format!("{error:#}"),
+                self.get_page(&page_id).await.ok().flatten(),
+            ),
         };
+        let placement = latest
+            .as_ref()
+            .map_or(PagePlacement::Unknown, PagePlacement::of);
+        if placement == PagePlacement::Parent(parent_uuid) {
+            return Ok(CreatedPage {
+                page: latest.unwrap_or(page),
+                nest_error: None,
+            });
+        }
         Ok(CreatedPage {
-            page,
-            nest_error: Some(nest_error),
+            page: latest.unwrap_or(page),
+            nest_error: Some(NestError { reason, placement }),
         })
     }
 

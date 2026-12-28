@@ -55,7 +55,7 @@ impl DocmostMcpServer {
         // The page exists but is not nested. Report success (an error invites a retry that
         // makes a duplicate), lead with the warning, and log the failed step on its own.
         let page_id = created.page.id.as_deref().unwrap_or("unknown");
-        tracing::warn!(%page_id, %parent, %nest_error, "Created page could not be nested under its parent");
+        tracing::warn!(%page_id, %parent, reason = %nest_error.reason, placement = ?nest_error.placement, "Created page could not be nested under its parent");
         if let Err(error) =
             crate::audit::record_mutation("create_page.nest", page_id, "failed").await
         {

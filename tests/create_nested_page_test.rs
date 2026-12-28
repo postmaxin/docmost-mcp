@@ -9,7 +9,7 @@ use std::sync::{
 use anyhow::Result;
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use docmost_mcp::{
-    docmost_client::DocmostClient,
+    docmost_client::{DocmostClient, PagePlacement},
     startup_config::normalize_base_url,
     storage::state_store::StateStore,
     types::{StartupConfig, StoredConfig, StoredSession},
@@ -34,6 +34,10 @@ struct Mock {
     fail_move: Arc<AtomicBool>,
     /// The move endpoint answers 200 but leaves the page where it is.
     ignore_move: Arc<AtomicBool>,
+    /// The move endpoint moves the page, then answers 500 anyway.
+    move_then_fail: Arc<AtomicBool>,
+    /// The info route answers 500 for the new page.
+    fail_new_page_info: Arc<AtomicBool>,
 }
 
 impl Mock {
@@ -103,6 +107,12 @@ async fn info_route(
     let page = match body["pageId"].as_str().unwrap_or_default() {
         "parent-slug" | PARENT_UUID => json!({ "id": PARENT_UUID, "spaceId": SPACE }),
         "other-space-parent" => json!({ "id": "other-uuid", "spaceId": "space-2" }),
+        NEW_PAGE if mock.fail_new_page_info.load(Ordering::SeqCst) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "message": "info exploded" })),
+            );
+        }
         NEW_PAGE => json!({
             "id": NEW_PAGE, "slugId": "islug-1", "title": "Child", "spaceId": SPACE,
             "parentPageId": *mock.new_page_parent.lock().unwrap(),
@@ -151,6 +161,12 @@ async fn move_route(
     }
     if !mock.ignore_move.load(Ordering::SeqCst) {
         *mock.new_page_parent.lock().unwrap() = body["parentPageId"].as_str().map(String::from);
+    }
+    if mock.move_then_fail.load(Ordering::SeqCst) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "message": "moved, then exploded" })),
+        );
     }
     (StatusCode::OK, page_envelope(json!({ "id": NEW_PAGE })))
 }
@@ -235,7 +251,12 @@ async fn failed_move_returns_the_created_page_with_nest_error() -> Result<()> {
 
     assert_eq!(created.page.id.as_deref(), Some(NEW_PAGE));
     let nest_error = created.nest_error.expect("nest_error set");
-    assert!(nest_error.contains("move exploded"), "{nest_error}");
+    assert!(
+        nest_error.reason.contains("move exploded"),
+        "{nest_error:?}"
+    );
+    // Re-read after the failure: still at the root.
+    assert_eq!(nest_error.placement, PagePlacement::Root);
     Ok(())
 }
 
@@ -250,7 +271,45 @@ async fn move_that_does_not_take_effect_is_reported() -> Result<()> {
         .await?;
 
     let nest_error = created.nest_error.expect("nest_error set");
-    assert!(nest_error.contains("space root"), "{nest_error}");
+    assert!(
+        nest_error.reason.contains("accepted the move"),
+        "{nest_error:?}"
+    );
+    assert_eq!(nest_error.placement, PagePlacement::Root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn move_that_errors_after_taking_effect_counts_as_nested() -> Result<()> {
+    // Docmost moved the page, but the call still failed: the re-read shows the page under
+    // the parent, so this is a plain success, not a warning to move it again.
+    let temp = TempDir::new()?;
+    let (client, mock) = spawn(&temp).await?;
+    mock.move_then_fail.store(true, Ordering::SeqCst);
+
+    let created = client
+        .create_page_nested(SPACE, "Child", Some("Hello"), Some("parent-slug"))
+        .await?;
+
+    assert_eq!(created.nest_error, None);
+    assert_eq!(created.page.parent_page_id.as_deref(), Some(PARENT_UUID));
+    Ok(())
+}
+
+#[tokio::test]
+async fn location_is_unknown_when_the_page_cannot_be_read_back() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (client, mock) = spawn(&temp).await?;
+    mock.fail_new_page_info.store(true, Ordering::SeqCst);
+
+    let created = client
+        .create_page_nested(SPACE, "Child", Some("Hello"), Some("parent-slug"))
+        .await
+        .expect("the page was created, so this is not an error");
+
+    assert_eq!(created.page.id.as_deref(), Some(NEW_PAGE));
+    let nest_error = created.nest_error.expect("nest_error set");
+    assert_eq!(nest_error.placement, PagePlacement::Unknown);
     Ok(())
 }
 

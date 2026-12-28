@@ -23,7 +23,8 @@ All notable changes are documented here. The format loosely follows
   tool now checks the parent first (it must exist and be in the same space, or
   nothing is created), imports the page, then moves it under the parent. If that
   move fails, the page still exists: the result is a success that leads with a
-  warning and the exact `docmost_move_page` call to finish, rather than an error
+  warning, says where the page is (read back from Docmost, or "could not be
+  confirmed"), and gives the exact `docmost_move_page` call to finish, rather than an error
   that would invite a duplicate-creating retry. The failed step is logged to the
   mutation audit log as `create_page.nest`.
 
