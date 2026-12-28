@@ -8,6 +8,15 @@ use crate::{
     types::{DocmostComment, DocmostPage, DocmostPageListItem, DocmostSpace},
 };
 
+/// A page made by [`super::DocmostClient::create_page_nested`].
+#[derive(Debug)]
+pub struct CreatedPage {
+    pub page: DocmostPage,
+    /// Set when the page was created but is NOT under the requested parent (it is at the
+    /// space root): why the move failed. The page itself exists either way.
+    pub nest_error: Option<String>,
+}
+
 /// Write operations (page create/update + structural moves). Split from the read
 /// methods to keep each file within the size limit; all share `DocmostClient`'s
 /// private request plumbing (accessible from this child module).
@@ -47,6 +56,80 @@ impl super::DocmostClient {
 
         self.request::<DocmostPage>("/api/pages/create", payload, true)
             .await
+    }
+
+    /// Create a page and nest it under `parent_page_id`, even when it has a Markdown body.
+    ///
+    /// A body goes through the import endpoint, which always creates at the space root, so
+    /// this checks the parent first (it must exist and be in `space_id`, else nothing is
+    /// created), imports, then moves the page under the parent. A move that fails after
+    /// the import does NOT make this an error: the page exists, and an error would invite
+    /// a retry that creates a duplicate. It comes back in [`CreatedPage::nest_error`].
+    pub async fn create_page_nested(
+        &self,
+        space_id: &str,
+        title: &str,
+        markdown: Option<&str>,
+        parent_page_id: Option<&str>,
+    ) -> Result<CreatedPage> {
+        let has_body = markdown.is_some_and(|markdown| !markdown.trim().is_empty());
+        let Some(parent) = parent_page_id.filter(|_| has_body) else {
+            // Title-only pages (or no parent): the plain create endpoint nests directly.
+            let page = self
+                .create_page(space_id, title, markdown, parent_page_id)
+                .await?;
+            return Ok(CreatedPage {
+                page,
+                nest_error: None,
+            });
+        };
+
+        // Docmost answers an unknown page with a 404, which surfaces as an error here.
+        let parent_page = self
+            .get_page(parent)
+            .await
+            .with_context(|| {
+                format!("Could not look up parent page {parent}. No page was created.")
+            })?
+            .ok_or_else(|| anyhow!("Parent page not found: {parent}. No page was created."))?;
+        let parent_uuid = parent_page.id.clone().ok_or_else(|| {
+            anyhow!("Docmost returned no ID for parent page {parent}. No page was created.")
+        })?;
+        if parent_page.space_id.as_deref() != Some(space_id) {
+            return Err(anyhow!(
+                "Parent page {parent} is in space {}, not {space_id}. No page was created.",
+                parent_page.space_id.as_deref().unwrap_or("(unknown)")
+            ));
+        }
+
+        let page = self.create_page(space_id, title, markdown, None).await?;
+        let Some(page_id) = page.id.clone() else {
+            return Ok(CreatedPage {
+                page,
+                nest_error: Some("Docmost returned no ID for the new page".to_string()),
+            });
+        };
+        let nest_error = match self.move_page(&page_id, Some(&parent_uuid)).await {
+            // Check where the page really ended up, not only that the move call succeeded.
+            Ok(moved) if moved.parent_page_id.as_deref() == Some(parent_uuid.as_str()) => {
+                return Ok(CreatedPage {
+                    page: moved,
+                    nest_error: None,
+                });
+            }
+            Ok(moved) => format!(
+                "Docmost accepted the move, but the page's parent is {} instead of {parent_uuid}",
+                moved
+                    .parent_page_id
+                    .as_deref()
+                    .unwrap_or("none (space root)")
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        Ok(CreatedPage {
+            page,
+            nest_error: Some(nest_error),
+        })
     }
 
     /// Upload a Markdown document to Docmost's import endpoint, creating a new page with

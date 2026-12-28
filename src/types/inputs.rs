@@ -130,7 +130,7 @@ pub struct CreatePageInput {
     pub markdown: Option<String>,
     #[serde(default)]
     #[schemars(
-        description = "Optional parent page ID to nest this page under (must be in the same space)."
+        description = "Optional parent page ID to nest this page under (must be in the same space). With a Markdown body the page is imported, then moved under the parent; the result warns if that move fails."
     )]
     pub parent_page_id: Option<String>,
 }

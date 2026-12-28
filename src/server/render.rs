@@ -292,6 +292,31 @@ pub fn format_created_page(page: &DocmostPage, requested_title: &str) -> String 
     lines.join("\n")
 }
 
+/// Format a create whose page exists but could not be nested under `parent`: it is at the
+/// space root. Leads with the warning so a caller can't read it as a plain success, and
+/// says not to re-run the create (that would make a duplicate page).
+pub fn format_created_page_not_nested(
+    page: &DocmostPage,
+    requested_title: &str,
+    parent: &str,
+    nest_error: &str,
+) -> String {
+    let page_id = format_optional_id(page.id.as_deref());
+    [
+        format!(
+            "WARNING: the page was created, but it is at the space root, NOT under parent \
+             page {parent}. Moving it there failed: {nest_error}"
+        ),
+        format!(
+            "Do not run docmost_create_page again (that would create a duplicate). To finish, \
+             run docmost_move_page with page_id {page_id} and parent_page_id {parent}."
+        ),
+        String::new(),
+        format_created_page(page, requested_title),
+    ]
+    .join("\n")
+}
+
 /// Format the update confirmation. `body_note` carries an optional caveat about the body
 /// update (e.g. "not applied on this server version"); it is appended only when present,
 /// so a title-only update or a fully-applied body update has no misleading note.
@@ -429,6 +454,34 @@ mod tests {
         assert!(output.contains("Page ID: Unknown"), "output: {output}");
         assert!(output.contains("Slug ID: Unknown"), "output: {output}");
         assert!(output.contains("Space ID: Unknown"), "output: {output}");
+    }
+
+    #[test]
+    fn format_created_page_not_nested_leads_with_warning_and_move_hint() {
+        let output = format_created_page_not_nested(
+            &page(json!({ "id": "p1", "slugId": "s1", "title": "Child", "spaceId": "space-1" })),
+            "Child",
+            "parent-1",
+            "HTTP 403: Forbidden",
+        );
+        assert!(output.starts_with("WARNING:"), "output: {output}");
+        assert!(
+            output.contains("NOT under parent page parent-1"),
+            "output: {output}"
+        );
+        assert!(output.contains("HTTP 403: Forbidden"), "output: {output}");
+        assert!(
+            output.contains("Do not run docmost_create_page again"),
+            "output: {output}"
+        );
+        assert!(
+            output.contains("page_id `p1` and parent_page_id parent-1"),
+            "output: {output}"
+        );
+        assert!(
+            output.contains("Created Docmost page \"Child\"."),
+            "output: {output}"
+        );
     }
 
     #[test]
